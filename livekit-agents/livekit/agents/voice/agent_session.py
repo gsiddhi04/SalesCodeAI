@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import time
+import os
 from collections.abc import AsyncIterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass
@@ -85,6 +86,10 @@ class VoiceOptions:
     use_tts_aligned_transcript: NotGivenOr[bool]
     preemptive_generation: bool
     tts_text_transforms: Sequence[TextTransforms] | None
+    # list of filler words/phrases to ignore while the agent is speaking
+    ignored_interruption_words: Sequence[str] | None = None
+    # confidence threshold under which short utterances may be ignored while agent speaks
+    ignored_interruption_confidence: float | None = None
 
 
 Userdata_T = TypeVar("Userdata_T")
@@ -169,6 +174,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         use_tts_aligned_transcript: NotGivenOr[bool] = NOT_GIVEN,
         tts_text_transforms: NotGivenOr[Sequence[TextTransforms] | None] = NOT_GIVEN,
         preemptive_generation: bool = False,
+        ignored_interruption_words: NotGivenOr[Sequence[str]] = NOT_GIVEN,
+        ignored_interruption_confidence: NotGivenOr[float] = NOT_GIVEN,
         conn_options: NotGivenOr[SessionConnectOptions] = NOT_GIVEN,
         loop: asyncio.AbstractEventLoop | None = None,
         # deprecated
@@ -290,8 +297,23 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 else DEFAULT_TTS_TEXT_TRANSFORMS
             ),
             preemptive_generation=preemptive_generation,
+            ignored_interruption_words=(
+                ignored_interruption_words
+                if is_given(ignored_interruption_words)
+                else (None)
+            ),
+            ignored_interruption_confidence=(
+                ignored_interruption_confidence
+                if is_given(ignored_interruption_confidence)
+                else (0.6)
+            ),
             use_tts_aligned_transcript=use_tts_aligned_transcript,
         )
+        # allow configuring ignored words via environment variable (comma-separated)
+        if self._opts.ignored_interruption_words is None:
+            env_words = os.environ.get("IGNORED_INTERRUPTION_WORDS")
+            if env_words:
+                self._opts.ignored_interruption_words = [w.strip() for w in env_words.split(",") if w.strip()]
         self._conn_options = conn_options or SessionConnectOptions()
         self._started = False
         self._turn_detection = turn_detection or None

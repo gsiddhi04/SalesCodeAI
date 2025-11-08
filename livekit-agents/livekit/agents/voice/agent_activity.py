@@ -1179,21 +1179,81 @@ class AgentActivity(RecognitionHooks):
         if ev.speech_duration >= self._session.options.min_interruption_duration:
             self._interrupt_by_audio_activity()
 
+    def _should_ignore_transcript(self, transcript: str, ev: stt.SpeechEvent | None) -> bool:
+        """
+        Decide whether to ignore a transcript as a filler interruption.
+
+        Rules:
+        - Only consider ignoring when the agent is currently speaking.
+        - If the transcript contains any token that is NOT in the ignored list, do NOT ignore.
+        - If the transcript is empty, do not ignore here (other logic may handle empties).
+        - If a confidence threshold is configured, and the confidence is below threshold,
+          we may ignore short/filler transcripts while agent is speaking.
+        """
+        if not transcript:
+            return False
+
+        # Only filter when the agent is speaking
+        if self._session.agent_state != "speaking":
+            return False
+
+        opts = self._session.options
+        ignored_words_cfg = opts.ignored_interruption_words
+        if not ignored_words_cfg:
+            return False
+
+        # normalize ignored words set
+        ignored_set = {w.strip().lower() for w in ignored_words_cfg}
+
+        # split words using tokenizer helper for multi-language friendliness
+        words = split_words(transcript, split_character=True)
+        normalized_words = [w.lower() for w in words if w.strip()]
+
+        # if any token is not in ignored set, it's not filler-only
+        for w in normalized_words:
+            if w not in ignored_set:
+                return False
+
+        # At this point, the transcript contains only filler tokens
+        # Optionally use confidence threshold to be more strict
+        if ev is not None:
+            try:
+                conf = ev.alternatives[0].confidence
+            except Exception:
+                conf = 1.0
+
+            threshold = opts.ignored_interruption_confidence
+            if threshold is not None and conf >= threshold:
+                # confident ASR but still only filler words — treat as valid speech
+                return False
+
+        # All tokens are ignored and confidence is below threshold -> ignore
+        return True
+
     def on_interim_transcript(self, ev: stt.SpeechEvent, *, speaking: bool | None) -> None:
         if isinstance(self.llm, llm.RealtimeModel) and self.llm.capabilities.user_transcription:
             # skip stt transcription if user_transcription is enabled on the realtime model
             return
 
+        # Filter filler-only interim transcripts while the agent is speaking.
+        transcript = ev.alternatives[0].text or ""
+        if self._should_ignore_transcript(transcript, ev):
+            logger.debug(
+                "ignored interim filler transcript during agent speaking",
+                extra={"transcript": transcript, "confidence": ev.alternatives[0].confidence},
+            )
+            return
+
         self._session._user_input_transcribed(
             UserInputTranscribedEvent(
                 language=ev.alternatives[0].language,
-                transcript=ev.alternatives[0].text,
+                transcript=transcript,
                 is_final=False,
                 speaker_id=ev.alternatives[0].speaker_id,
             ),
         )
 
-        if ev.alternatives[0].text:
+        if transcript:
             self._interrupt_by_audio_activity()
 
             if (
@@ -1209,10 +1269,20 @@ class AgentActivity(RecognitionHooks):
             # skip stt transcription if user_transcription is enabled on the realtime model
             return
 
+        transcript = ev.alternatives[0].text or ""
+
+        # If agent is speaking and transcript is filler-only, ignore it.
+        if self._should_ignore_transcript(transcript, ev):
+            logger.info(
+                "ignored final filler transcript during agent speaking",
+                extra={"transcript": transcript, "confidence": ev.alternatives[0].confidence},
+            )
+            return
+
         self._session._user_input_transcribed(
             UserInputTranscribedEvent(
                 language=ev.alternatives[0].language,
-                transcript=ev.alternatives[0].text,
+                transcript=transcript,
                 is_final=True,
                 speaker_id=ev.alternatives[0].speaker_id,
             ),
